@@ -121,18 +121,15 @@ namespace Exam.Infrastructure.Services
                 var grade = PaperQuotas.NormalizeGrade(quota.Grade);
                 query = query.Where(q => q.Grade == null || q.Grade == "" || q.Grade.Contains(grade));
             }
-            if (!string.IsNullOrWhiteSpace(quota.DifficultyLevel))
+            // Only pin the SQL band when strict. Otherwise çətin→orta→asan can
+            // still run in-memory inside the same MainTopic.
+            if (quota.DifficultyStrict == true && !string.IsNullOrWhiteSpace(quota.DifficultyLevel))
             {
                 var levels = quota.DifficultyLevel
                     .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
                 query = query.Where(q => q.DifficultyLevel != null && levels.Contains(q.DifficultyLevel));
             }
-            if (quota.Topics is { Count: > 0 })
-            {
-                var topics = quota.Topics.Where(t => !string.IsNullOrWhiteSpace(t)).Select(t => t.Trim()).ToList();
-                if (topics.Count > 0)
-                    query = query.Where(q => q.MainTopic != null && topics.Contains(q.MainTopic));
-            }
+            var wantedTopics = BankTopics.Resolve(quota.Topics);
             if (!string.IsNullOrWhiteSpace(quota.Subject))
             {
                 var subject = quota.Subject.Trim();
@@ -151,12 +148,15 @@ namespace Exam.Infrastructure.Services
                 pool = pool.Where(q => !IsIsbat(q)).ToList();
             if (!allowSituation)
                 pool = pool.Where(q => string.IsNullOrWhiteSpace(q.SituationId)).ToList();
+            // Exact MainTopic only. Empty match stays empty — never keep a broader pool.
+            if (wantedTopics.Count > 0)
+                pool = BankTopics.Filter(pool, wantedTopics);
 
             var copyCounts = await LoadCopyCountsAsync(cancellationToken);
-            var selected = SelectPool(pool, paper, allowSituation, copyCounts);
+            var selected = SelectPool(pool, paper, allowSituation, copyCounts, quota, out var usedDifficultyFallback);
             ExamSharing.EnsurePublicAllowsTopics(
                 exam.IsPublic,
-                (quota.Topics ?? Enumerable.Empty<string>()).Concat(selected.Select(q => q.MainTopic)));
+                wantedTopics.Concat(selected.Select(q => q.MainTopic)));
             await ReplaceOrConflictAsync(examId, cancellationToken);
             var selectedIds = selected.Select(q => q.Id).ToList();
             var bankOptions = selectedIds.Count == 0
@@ -225,6 +225,10 @@ namespace Exam.Infrastructure.Services
             await _context.SaveChangesAsync(cancellationToken);
 
             var warnings = new List<string>();
+            if (wantedTopics.Count > 0 && selected.Count == 0)
+                warnings.Add("Mövzu filtri dəqiq MainTopic uyğunluğu verdi; bankda bu fəsil yoxdur (digər mövzularla doldurulmadı).");
+            if (usedDifficultyFallback)
+                warnings.Add("Mövzu kvotasında çətin/orta tapılmadı; boş zolaq eyni mövzu içində asan tərəfə endirildi (çətin→orta→asan).");
             if (!paper.FillAny)
             {
                 WarnIfShort(warnings, "MCQ", paper.Mcq, counts[BankSlot.Mcq]);
@@ -277,11 +281,14 @@ namespace Exam.Infrastructure.Services
             List<QuestionBank> pool,
             PaperQuota paper,
             bool allowSituation,
-            IReadOnlyDictionary<string, int> copies)
+            IReadOnlyDictionary<string, int> copies,
+            FromBankRequestDto quota,
+            out bool usedDifficultyFallback)
         {
             var rng = Random.Shared;
             var used = new HashSet<int>();
             var result = new List<QuestionBank>();
+            usedDifficultyFallback = false;
 
             if (allowSituation && paper.Situation > 0)
             {
@@ -318,17 +325,13 @@ namespace Exam.Infrastructure.Services
             {
                 var need = Math.Max(0, paper.Mcq - result.Count);
                 var candidates = pool.Where(q => !used.Contains(q.Id) && Classify(q) != BankSlot.Situation);
-                foreach (var q in BankUsage.TakePreferred(candidates, need, result, copies, rng))
-                {
-                    used.Add(q.Id);
-                    result.Add(q);
-                }
+                TakeWithBands(result, used, candidates, need, copies, rng, quota, ref usedDifficultyFallback);
                 return result;
             }
 
-            TakeSlot(result, used, pool, BankSlot.Mcq, paper.Mcq, copies, rng);
-            TakeSlot(result, used, pool, BankSlot.OpenCoded, paper.OpenCoded, copies, rng);
-            TakeSlot(result, used, pool, BankSlot.Written, paper.Written, copies, rng);
+            TakeSlot(result, used, pool, BankSlot.Mcq, paper.Mcq, copies, rng, quota, ref usedDifficultyFallback);
+            TakeSlot(result, used, pool, BankSlot.OpenCoded, paper.OpenCoded, copies, rng, quota, ref usedDifficultyFallback);
+            TakeSlot(result, used, pool, BankSlot.Written, paper.Written, copies, rng, quota, ref usedDifficultyFallback);
             return result;
         }
 
@@ -339,11 +342,45 @@ namespace Exam.Infrastructure.Services
             BankSlot slot,
             int need,
             IReadOnlyDictionary<string, int> copies,
-            Random rng)
+            Random rng,
+            FromBankRequestDto quota,
+            ref bool usedDifficultyFallback)
         {
             if (need <= 0) return;
             var candidates = pool.Where(q => !used.Contains(q.Id) && Classify(q) == slot);
-            foreach (var q in BankUsage.TakePreferred(candidates, need, result, copies, rng))
+            TakeWithBands(result, used, candidates, need, copies, rng, quota, ref usedDifficultyFallback);
+        }
+
+        private static void TakeWithBands(
+            List<QuestionBank> result,
+            HashSet<int> used,
+            IEnumerable<QuestionBank> candidates,
+            int need,
+            IReadOnlyDictionary<string, int> copies,
+            Random rng,
+            FromBankRequestDto quota,
+            ref bool usedDifficultyFallback)
+        {
+            var bands = BankDifficulty.Plan(
+                need,
+                mix: false,
+                quota.AsanCount,
+                quota.OrtaCount,
+                quota.CetinCount,
+                quota.DifficultyLevel);
+            List<QuestionBank> taken;
+            if (bands == null)
+            {
+                taken = BankUsage.TakePreferred(candidates, need, result, copies, rng);
+            }
+            else
+            {
+                taken = BankDifficulty.Fill(
+                    candidates, need, result, copies, rng, bands, out var fell,
+                    strict: quota.DifficultyStrict == true);
+                if (fell) usedDifficultyFallback = true;
+            }
+            foreach (var q in taken)
             {
                 used.Add(q.Id);
                 result.Add(q);
