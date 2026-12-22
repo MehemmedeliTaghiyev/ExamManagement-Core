@@ -39,4 +39,15 @@ namespace Exam.Core.DTOs.QuestionBank
         public bool? ClearFigure { get; set; }
         public List<BankCardOptionDto>? Options { get; set; }
     }
+
+    public class CreateBankCardDto
+    {
+        public string? MainTopic { get; set; }
+        public string? Text { get; set; }
+        public string? InputKind { get; set; }
+        public string? CorrectText { get; set; }
+        public string? DifficultyLevel { get; set; }
+        public string? Grade { get; set; }
+        public List<BankCardOptionDto>? Options { get; set; }
+    }
 }

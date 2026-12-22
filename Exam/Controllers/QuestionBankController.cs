@@ -64,6 +64,21 @@ namespace Exam.Controllers
             return Ok(await _bank.ListCardsAsync(topic, skipApproved, cancellationToken));
         }
 
+        /// <summary>Admin: add a new bank card (stem, answers, optional figure after create).</summary>
+        [HttpPost("cards")]
+        public async Task<IActionResult> Create([FromBody] CreateBankCardDto dto, CancellationToken cancellationToken)
+        {
+            if (!RoleClaims.IsAdmin(User)) return Forbid();
+            try
+            {
+                return Ok(await _bank.CreateCardAsync(dto, cancellationToken));
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(new { message = ex.Message });
+            }
+        }
+
         /// <summary>Admin: edit stem, answers, optional figure URL on a bank card.</summary>
         [HttpPut("{id:int}")]
         public async Task<IActionResult> Update(int id, [FromBody] UpdateBankCardDto dto, CancellationToken cancellationToken)

@@ -546,6 +546,75 @@ namespace Exam.Infrastructure.Services
             return await MapCardsAsync(rows, cancellationToken);
         }
 
+        public async Task<BankCardDto> CreateCardAsync(CreateBankCardDto dto, CancellationToken cancellationToken = default)
+        {
+            EnsureApprovedColumn();
+            dto ??= new CreateBankCardDto();
+            var topic = (dto.MainTopic ?? "").Trim();
+            var text = (dto.Text ?? "").Trim();
+            if (string.IsNullOrWhiteSpace(topic))
+                throw new ArgumentException("Mövzu yazın.");
+            if (string.IsNullOrWhiteSpace(text))
+                throw new ArgumentException("Şərt yazın.");
+
+            var kind = (dto.InputKind ?? "Choice").Trim();
+            var open = string.Equals(kind, "Text", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(kind, "Integer", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(kind, "Decimal", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(kind, "OpenEnded", StringComparison.OrdinalIgnoreCase);
+
+            var options = (dto.Options ?? new List<BankCardOptionDto>())
+                .Select(o => new QuestionBankOption
+                {
+                    OptionText = (o.Text ?? "").Trim(),
+                    IsCorrect = o.IsCorrect
+                })
+                .Where(o => o.OptionText.Length > 0 || o.IsCorrect)
+                .ToList();
+
+            if (open)
+            {
+                if (string.IsNullOrWhiteSpace(dto.CorrectText))
+                    throw new ArgumentException("Açıq cavab yazın.");
+            }
+            else if (options.Count < 2)
+            {
+                throw new ArgumentException("Ən azı iki cavab variantı yazın.");
+            }
+            else if (!options.Any(o => o.IsCorrect))
+            {
+                throw new ArgumentException("Düzgün cavabı işarələyin.");
+            }
+
+            var row = new QuestionBank
+            {
+                Qnum = await NextAdminQnumAsync(cancellationToken),
+                Text = text,
+                Type = open ? QuestionType.OpenEnded : QuestionType.SingleChoice,
+                InputKind = open ? "Text" : "Choice",
+                CorrectText = string.IsNullOrWhiteSpace(dto.CorrectText) ? null : dto.CorrectText.Trim(),
+                DifficultyLevel = NormalizeDifficulty(dto.DifficultyLevel),
+                Grade = string.IsNullOrWhiteSpace(dto.Grade) ? null : dto.Grade.Trim(),
+                Subject = "Riyaziyyat",
+                MainTopic = topic,
+                Approved = false,
+            };
+
+            _context.QuestionBank.Add(row);
+            await _context.SaveChangesAsync(cancellationToken);
+
+            if (!open && options.Count > 0)
+            {
+                foreach (var opt in options)
+                    opt.QuestionBankId = row.Id;
+                _context.QuestionBankOptions.AddRange(options);
+                await _context.SaveChangesAsync(cancellationToken);
+            }
+
+            var mapped = await MapCardsAsync(new List<QuestionBank> { row }, cancellationToken);
+            return mapped[0];
+        }
+
         public async Task<BankCardDto?> UpdateCardAsync(int id, UpdateBankCardDto dto, CancellationToken cancellationToken = default)
         {
             EnsureApprovedColumn();
@@ -656,6 +725,38 @@ namespace Exam.Infrastructure.Services
                     }).ToList()
                 };
             }).ToList();
+        }
+
+        private async Task<string> NextAdminQnumAsync(CancellationToken cancellationToken)
+        {
+            var existing = await _context.QuestionBank.AsNoTracking()
+                .Where(q => q.Qnum.StartsWith("A"))
+                .Select(q => q.Qnum)
+                .ToListAsync(cancellationToken);
+            var max = 0;
+            foreach (var q in existing)
+            {
+                var tail = q.Length > 1 ? q[1..] : "";
+                if (int.TryParse(tail, out var n) && n > max)
+                    max = n;
+            }
+            var used = new HashSet<string>(existing, StringComparer.OrdinalIgnoreCase);
+            string next;
+            do
+            {
+                max++;
+                next = "A" + max.ToString("000000");
+            } while (used.Contains(next));
+            return next;
+        }
+
+        private static string? NormalizeDifficulty(string? raw)
+        {
+            var v = (raw ?? "").Trim().ToLowerInvariant();
+            if (v is "asan" or "easy") return "asan";
+            if (v is "orta" or "medium") return "orta";
+            if (v is "çətin" or "cetin" or "cətin" or "hard") return "çətin";
+            return string.IsNullOrWhiteSpace(raw) ? null : raw.Trim();
         }
     }
 }
