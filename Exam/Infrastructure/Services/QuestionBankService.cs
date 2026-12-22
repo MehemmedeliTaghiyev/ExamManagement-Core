@@ -492,5 +492,271 @@ namespace Exam.Infrastructure.Services
             if (need > got)
                 warnings.Add($"{label}: requested {need}, copied {got}.");
         }
+
+        public async Task<IReadOnlyList<BankTopicDto>> ListTopicsAsync(CancellationToken cancellationToken = default)
+        {
+            EnsureApprovedColumn();
+            var rows = await _context.QuestionBank
+                .AsNoTracking()
+                .Select(q => new { q.MainTopic, q.Approved })
+                .ToListAsync(cancellationToken);
+
+            return rows
+                .Select(q => string.IsNullOrWhiteSpace(q.MainTopic) ? "Mövzu yoxdur" : q.MainTopic.Trim())
+                .GroupBy(topic => topic, StringComparer.OrdinalIgnoreCase)
+                .Select(g =>
+                {
+                    var sample = rows.Where(r =>
+                    {
+                        var name = string.IsNullOrWhiteSpace(r.MainTopic) ? "Mövzu yoxdur" : r.MainTopic.Trim();
+                        return string.Equals(name, g.Key, StringComparison.OrdinalIgnoreCase);
+                    }).ToList();
+                    var approved = sample.Count(r => r.Approved);
+                    return new BankTopicDto
+                    {
+                        Topic = g.First(),
+                        Count = sample.Count,
+                        Approved = approved,
+                        Pending = sample.Count - approved
+                    };
+                })
+                .OrderBy(t => t.Topic, StringComparer.CurrentCultureIgnoreCase)
+                .ToList();
+        }
+
+        public async Task<IReadOnlyList<BankCardDto>> ListCardsAsync(string? topic, bool skipApproved, CancellationToken cancellationToken = default)
+        {
+            EnsureApprovedColumn();
+            var query = _context.QuestionBank.AsQueryable();
+            if (!string.IsNullOrWhiteSpace(topic))
+            {
+                var needle = topic.Trim();
+                if (string.Equals(needle, "Mövzu yoxdur", StringComparison.OrdinalIgnoreCase))
+                    query = query.Where(q => q.MainTopic == null || q.MainTopic == "");
+                else
+                    query = query.Where(q => q.MainTopic == needle);
+            }
+            if (skipApproved)
+                query = query.Where(q => !q.Approved);
+
+            var rows = await query
+                .OrderBy(q => q.Qnum)
+                .ThenBy(q => q.Id)
+                .ToListAsync(cancellationToken);
+            return await MapCardsAsync(rows, cancellationToken);
+        }
+
+        public async Task<BankCardDto> CreateCardAsync(CreateBankCardDto dto, CancellationToken cancellationToken = default)
+        {
+            EnsureApprovedColumn();
+            dto ??= new CreateBankCardDto();
+            var topic = (dto.MainTopic ?? "").Trim();
+            var text = (dto.Text ?? "").Trim();
+            if (string.IsNullOrWhiteSpace(topic))
+                throw new ArgumentException("Mövzu yazın.");
+            if (string.IsNullOrWhiteSpace(text))
+                throw new ArgumentException("Şərt yazın.");
+
+            var kind = (dto.InputKind ?? "Choice").Trim();
+            var open = string.Equals(kind, "Text", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(kind, "Integer", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(kind, "Decimal", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(kind, "OpenEnded", StringComparison.OrdinalIgnoreCase);
+
+            var options = (dto.Options ?? new List<BankCardOptionDto>())
+                .Select(o => new QuestionBankOption
+                {
+                    OptionText = (o.Text ?? "").Trim(),
+                    IsCorrect = o.IsCorrect
+                })
+                .Where(o => o.OptionText.Length > 0 || o.IsCorrect)
+                .ToList();
+
+            if (open)
+            {
+                if (string.IsNullOrWhiteSpace(dto.CorrectText))
+                    throw new ArgumentException("Açıq cavab yazın.");
+            }
+            else if (options.Count < 2)
+            {
+                throw new ArgumentException("Ən azı iki cavab variantı yazın.");
+            }
+            else if (!options.Any(o => o.IsCorrect))
+            {
+                throw new ArgumentException("Düzgün cavabı işarələyin.");
+            }
+
+            var row = new QuestionBank
+            {
+                Qnum = await NextAdminQnumAsync(cancellationToken),
+                Text = text,
+                Type = open ? QuestionType.OpenEnded : QuestionType.SingleChoice,
+                InputKind = open ? "Text" : "Choice",
+                CorrectText = string.IsNullOrWhiteSpace(dto.CorrectText) ? null : dto.CorrectText.Trim(),
+                DifficultyLevel = NormalizeDifficulty(dto.DifficultyLevel),
+                Grade = string.IsNullOrWhiteSpace(dto.Grade) ? null : dto.Grade.Trim(),
+                Subject = "Riyaziyyat",
+                MainTopic = topic,
+                Approved = false,
+            };
+
+            _context.QuestionBank.Add(row);
+            await _context.SaveChangesAsync(cancellationToken);
+
+            if (!open && options.Count > 0)
+            {
+                foreach (var opt in options)
+                    opt.QuestionBankId = row.Id;
+                _context.QuestionBankOptions.AddRange(options);
+                await _context.SaveChangesAsync(cancellationToken);
+            }
+
+            var mapped = await MapCardsAsync(new List<QuestionBank> { row }, cancellationToken);
+            return mapped[0];
+        }
+
+        public async Task<BankCardDto?> UpdateCardAsync(int id, UpdateBankCardDto dto, CancellationToken cancellationToken = default)
+        {
+            EnsureApprovedColumn();
+            var row = await _context.QuestionBank.FirstOrDefaultAsync(q => q.Id == id, cancellationToken);
+            if (row == null) return null;
+            dto ??= new UpdateBankCardDto();
+
+            if (dto.Text != null)
+                row.Text = dto.Text.Trim();
+            if (dto.CorrectText != null)
+                row.CorrectText = string.IsNullOrWhiteSpace(dto.CorrectText) ? null : dto.CorrectText.Trim();
+            if (dto.ClearFigure == true)
+                row.FigureUrl = null;
+            else if (dto.FigureUrl != null)
+                row.FigureUrl = string.IsNullOrWhiteSpace(dto.FigureUrl) ? null : dto.FigureUrl.Trim();
+
+            if (dto.Options != null)
+            {
+                var existing = await _context.QuestionBankOptions
+                    .Where(o => o.QuestionBankId == row.Id)
+                    .ToListAsync(cancellationToken);
+                _context.QuestionBankOptions.RemoveRange(existing);
+                var next = dto.Options
+                    .Select(o => new QuestionBankOption
+                    {
+                        QuestionBankId = row.Id,
+                        OptionText = (o.Text ?? "").Trim(),
+                        IsCorrect = o.IsCorrect
+                    })
+                    .Where(o => o.OptionText.Length > 0 || o.IsCorrect)
+                    .ToList();
+                if (next.Count > 0)
+                    _context.QuestionBankOptions.AddRange(next);
+            }
+
+            await _context.SaveChangesAsync(cancellationToken);
+            var mapped = await MapCardsAsync(new List<QuestionBank> { row }, cancellationToken);
+            return mapped.FirstOrDefault();
+        }
+
+        public async Task<BankCardDto?> SetFigureAsync(int id, string figureUrl, CancellationToken cancellationToken = default)
+        {
+            EnsureApprovedColumn();
+            var row = await _context.QuestionBank.FirstOrDefaultAsync(q => q.Id == id, cancellationToken);
+            if (row == null) return null;
+            row.FigureUrl = string.IsNullOrWhiteSpace(figureUrl) ? null : figureUrl.Trim();
+            await _context.SaveChangesAsync(cancellationToken);
+            var mapped = await MapCardsAsync(new List<QuestionBank> { row }, cancellationToken);
+            return mapped.FirstOrDefault();
+        }
+
+        public async Task<BankCardDto?> ApproveCardAsync(int id, CancellationToken cancellationToken = default)
+        {
+            EnsureApprovedColumn();
+            var row = await _context.QuestionBank.FirstOrDefaultAsync(q => q.Id == id, cancellationToken);
+            if (row == null) return null;
+            row.Approved = true;
+            await _context.SaveChangesAsync(cancellationToken);
+            var mapped = await MapCardsAsync(new List<QuestionBank> { row }, cancellationToken);
+            return mapped.FirstOrDefault();
+        }
+
+        private void EnsureApprovedColumn()
+        {
+            try
+            {
+                _context.Database.ExecuteSqlRaw(
+                    "IF COL_LENGTH('QuestionBank', 'Approved') IS NULL ALTER TABLE QuestionBank ADD Approved bit NOT NULL CONSTRAINT DF_QuestionBank_Approved DEFAULT(0);");
+            }
+            catch
+            {
+                /* already exists / no permission */
+            }
+        }
+
+        private async Task<List<BankCardDto>> MapCardsAsync(List<QuestionBank> rows, CancellationToken cancellationToken)
+        {
+            if (rows.Count == 0) return new List<BankCardDto>();
+            var ids = rows.Select(r => r.Id).ToList();
+            var options = await _context.QuestionBankOptions
+                .AsNoTracking()
+                .Where(o => ids.Contains(o.QuestionBankId))
+                .OrderBy(o => o.Id)
+                .ToListAsync(cancellationToken);
+            var byBank = options.GroupBy(o => o.QuestionBankId).ToDictionary(g => g.Key, g => g.ToList());
+
+            return rows.Select(row =>
+            {
+                byBank.TryGetValue(row.Id, out var opts);
+                return new BankCardDto
+                {
+                    Id = row.Id,
+                    Qnum = row.Qnum,
+                    Text = row.Text ?? "",
+                    InputKind = row.InputKind ?? "Choice",
+                    Type = row.Type.ToString(),
+                    CorrectText = row.CorrectText,
+                    DifficultyLevel = row.DifficultyLevel,
+                    Grade = row.Grade,
+                    MainTopic = row.MainTopic,
+                    FigureUrl = row.FigureUrl,
+                    Approved = row.Approved,
+                    Options = (opts ?? new List<QuestionBankOption>()).Select(o => new BankCardOptionDto
+                    {
+                        Id = o.Id,
+                        Text = o.OptionText,
+                        IsCorrect = o.IsCorrect
+                    }).ToList()
+                };
+            }).ToList();
+        }
+
+        private async Task<string> NextAdminQnumAsync(CancellationToken cancellationToken)
+        {
+            var existing = await _context.QuestionBank.AsNoTracking()
+                .Where(q => q.Qnum.StartsWith("A"))
+                .Select(q => q.Qnum)
+                .ToListAsync(cancellationToken);
+            var max = 0;
+            foreach (var q in existing)
+            {
+                var tail = q.Length > 1 ? q[1..] : "";
+                if (int.TryParse(tail, out var n) && n > max)
+                    max = n;
+            }
+            var used = new HashSet<string>(existing, StringComparer.OrdinalIgnoreCase);
+            string next;
+            do
+            {
+                max++;
+                next = "A" + max.ToString("000000");
+            } while (used.Contains(next));
+            return next;
+        }
+
+        private static string? NormalizeDifficulty(string? raw)
+        {
+            var v = (raw ?? "").Trim().ToLowerInvariant();
+            if (v is "asan" or "easy") return "asan";
+            if (v is "orta" or "medium") return "orta";
+            if (v is "çətin" or "cetin" or "cətin" or "hard") return "çətin";
+            return string.IsNullOrWhiteSpace(raw) ? null : raw.Trim();
+        }
     }
 }

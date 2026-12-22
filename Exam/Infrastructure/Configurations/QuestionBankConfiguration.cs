@@ -66,6 +66,10 @@ namespace Exam.Infrastructure.Configurations
                 .HasDefaultValue(0);
 
             builder.Property(q => q.LastUsedAt);
+
+            builder.Property(q => q.Approved)
+                .HasDefaultValue(false)
+                .IsRequired();
         }
     }
 }

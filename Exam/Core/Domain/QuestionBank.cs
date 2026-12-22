@@ -23,5 +23,7 @@ namespace Exam.Core.Domain
         /// <summary>Distinct exams that copied this Qnum (SourceQnum). Unused rows are preferred.</summary>
         public int UseCount { get; set; }
         public DateTime? LastUsedAt { get; set; }
+        /// <summary>Admin clarity review. Approved cards are skipped in the exam-card queue.</summary>
+        public bool Approved { get; set; }
     }
 }
